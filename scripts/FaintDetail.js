@@ -31,7 +31,7 @@ then dim nebula is brightened without touching the bright parts. The original im
 CoreApplication.ensureMinimumVersion( 1, 9, 4 );
 
 const FD_TITLE = "FaintDetail";
-const FD_VERSION = "0.6.0";
+const FD_VERSION = "0.6.1";
 const FD_SETTINGS_KEY = "FaintDetail/adjustments";
 
 // An image with a higher median than this is taken to be stretched.
@@ -42,6 +42,7 @@ const FD_FINE = 4;          // the layers with the detail: structures up to abou
 const FD_SHARP = 3;         // the layers that need every pixel; the others use a reduced image
 const FD_REDUCE = 4;        // side of the cells of the reduced image, in pixels
 const FD_GLOW = 32;         // the last step that smooths the wide glow, in cells of the reduced image
+const FD_LANE = 48;         // half the width of the widest dark lane, in cells of the reduced image
 const FD_TILE = 384;        // side of the tiles of the sharp layers, in pixels
 const FD_MARGIN = 32;       // pixels around a tile that take part in its calculation
 const FD_MAX_COVER = 60;    // largest radius of a star, in pixels
@@ -472,7 +473,7 @@ function fdLiftStarsOnce( data, w, h, width = 0 )
       light[i] = soft.get( i )*fade.get( i )*(mask[i] - 1)/254;
       mask[i] = 1;
    }
-   return { light: light, mask: mask, count: stars.length, width: width };
+   return { light: light, mask: mask, count: stars.length, width: width, stars: stars };
 }
 
 /*
@@ -530,6 +531,84 @@ function fdLiftRest( data, all, w, h )
    }
 }
 
+/*
+ * The haze around bright stars, from the optics or thin clouds, would be taken for nebula.
+ * All stars of an image have the same haze, only stronger or weaker with their light. So
+ * the typical haze is measured first, and each star is then given up to about that much of
+ * the light around it. What is more than that is nebula.
+ */
+function fdLiftHalos( data, all, w, h )
+{
+   const STEP = 3, FAR = 120, RINGS = FAR/STEP;
+   let noise = fdNoise( data, w, h, 1 );
+   let ringsOf = s =>
+   {
+      // The middle of eight directions, so that nebula on one side does not count.
+      return Array.from( { length: RINGS }, ( _, k ) =>
+      {
+         let sectors = [];
+         for ( let q = 0; q < 8; ++q )
+         {
+            let v = [];
+            for ( let r = k*STEP; r < (k + 1)*STEP; ++r )
+               for ( let m = 0, n = Math.max( 1, Math.min( 12, Math.round( r*Math.PI/4 ) ) ); m < n; ++m )
+               {
+                  let a = 2*Math.PI*(q + (m + 0.5)/n)/8, x = Math.round( s.x + r*Math.cos( a ) ), y = Math.round( s.y + r*Math.sin( a ) );
+                  if ( x >= 0 && y >= 0 && x < w && y < h )
+                     v.push( data[y*w + x] );
+               }
+            if ( v.length > 0 )
+               sectors.push( fdMedianOf( v ) );
+         }
+         return (sectors.length >= 4) ? fdMedianOf( sectors ) : NaN;
+      } );
+   };
+   let measured = all.stars.filter( s => s.height > 200*noise ).slice( 0, 2000 ).map( s =>
+   {
+      let flux = 0, x0 = Math.round( s.x ), y0 = Math.round( s.y );
+      for ( let y = Math.max( 0, y0 - s.cover ); y <= Math.min( h - 1, y0 + s.cover ); ++y )
+         for ( let x = Math.max( 0, x0 - s.cover ); x <= Math.min( w - 1, x0 + s.cover ); ++x )
+            flux += all.light[y*w + x];
+      return { star: s, flux: flux, profile: ringsOf( s ) };
+   } ).filter( m => m.flux > 0 && m.profile.every( v => !isNaN( v ) ) );
+   if ( measured.length < 5 )
+      return;
+
+   // The typical haze for a star of light 1. The brightest stars show it best.
+   let best = measured.slice().sort( ( a, b ) => b.flux - a.flux ).slice( 0, Math.max( 5, Math.min( 40, Math.round( measured.length/4 ) ) ) );
+   let level = m => fdMedianOf( m.profile.slice( RINGS - 5 ) );
+   let typical = Array.from( { length: RINGS }, ( _, k ) => fdMedianOf( best.map( m => (m.profile[k] - level( m ))/m.flux ) ) );
+   for ( let k = RINGS - 2; k >= 0; --k )
+      typical[k] = Math.max( 0, typical[k], typical[k + 1] );
+   if ( !(typical[0] > 0) )
+      return;
+
+   measured.sort( ( a, b ) => b.flux - a.flux );
+   for ( let { star: s, flux } of measured )
+   {
+      // The haze ends where it is far below the noise.
+      let end = 0;
+      while ( end < RINGS && typical[end]*flux > 0.04*noise )
+         ++end;
+      if ( end < 2 )
+         continue;
+      // Measured again, because the haze of a brighter star beside it is gone by now.
+      let profile = ringsOf( s ), outside = fdMedianOf( profile.slice( Math.min( end, RINGS - 4 ), Math.min( end, RINGS - 4 ) + 4 ) );
+      let haze = profile.map( ( v, k ) => (k < end) ? Math.max( 0, Math.min( 2.5*typical[k]*flux, v - outside ) ) : 0 );
+      let r = end*STEP, x0 = Math.round( s.x ), y0 = Math.round( s.y );
+      for ( let y = Math.max( 0, y0 - r ); y <= Math.min( h - 1, y0 + r ); ++y )
+         for ( let x = Math.max( 0, x0 - r ); x <= Math.min( w - 1, x0 + r ); ++x )
+         {
+            let k = Math.max( 0, Math.hypot( x - s.x, y - s.y )/STEP - 0.5 ), i = Math.floor( k );
+            if ( i >= RINGS - 1 )
+               continue;
+            let v = haze[i] + (k - i)*(haze[i + 1] - haze[i]);
+            data[y*w + x] -= v;
+            all.light[y*w + x] += v;
+         }
+   }
+}
+
 // A star close to a brighter one is only found once that one is gone, so this is repeated.
 function fdLiftStars( data, w, h )
 {
@@ -547,6 +626,7 @@ function fdLiftStars( data, w, h )
       all.count += more.count;
    }
    fdLiftRest( data, all, w, h );
+   fdLiftHalos( data, all, w, h );
    return all;
 }
 
@@ -1016,6 +1096,50 @@ function fdLayers( channel, data, w, h, from, to, settings )
    return { layers: layers, rest: data };
 }
 
+// The largest value within a distance, in a row or column of an image.
+function fdSpread( data, out, first, stride, n, reach, sign )
+{
+   let queue = new Int32Array( n ), head = 0, tail = 0;
+   for ( let i = 0; i < n + reach; ++i )
+   {
+      if ( i < n )
+      {
+         let v = sign*data[first + i*stride];
+         while ( tail > head && sign*data[first + queue[tail - 1]*stride] <= v )
+            --tail;
+         queue[tail++] = i;
+      }
+      if ( i >= reach )
+      {
+         while ( queue[head] < i - 2*reach )
+            ++head;
+         out[first + (i - reach)*stride] = data[first + queue[head]*stride];
+      }
+   }
+}
+
+/*
+ * How far each place is below the light on both sides of it. This tells the dark lanes and
+ * holes in a nebula from the sky beside it, which has light on one side only.
+ */
+function fdLanes( data, w, h )
+{
+   let reach = Math.max( 4, Math.round( Math.min( FD_LANE, w/8, h/8 ) ) ), a = data, b;
+   for ( let sign of [1, -1] )
+   {
+      b = new Float32Array( w*h );
+      for ( let y = 0; y < h; ++y )
+         fdSpread( a, b, y*w, 1, w, reach, sign );
+      a = b;
+      b = new Float32Array( w*h );
+      for ( let x = 0; x < w; ++x )
+         fdSpread( a, b, x, w, h, reach, sign );
+      a = b;
+   }
+   // Softened, but not beyond the edge of the nebula.
+   return fdSmooth( fdSmooth( a, w, h, 2 ), w, h, 4 ).map( ( v, i ) => Math.max( 0, Math.min( v, a[i] ) - data[i] ) );
+}
+
 /*
  * Separates light from noise in the large layers, for the whole image. That is quick,
  * because it works on the reduced image. The sharp layers follow tile by tile, where
@@ -1042,6 +1166,7 @@ function fdFindDetail( channel, w, h, settings )
    for ( let step = 1; step <= Math.min( FD_GLOW, rw/8, rh/8 ); step *= 2 )
       glow = fdSmooth( glow, rw, rh, step );
    channel.lowGlow = { data: glow, width: rw, height: rh };
+   channel.lowLanes = { data: fdLanes( smooth, rw, rh ), width: rw, height: rh };
 
    channel.largeNoise = Math.max( 1e-9, Math.hypot( ...fdSigmas( channel, FD_FINE, Infinity, settings ) ) );
    let levels = fdBlockLevels( smooth, rw, rh, FD_BLOCK/FD_REDUCE );
@@ -1538,7 +1663,7 @@ function fdCorrectWithSurvey( view, choice )
 
 /*
  * Everything the adjustments need, for each channel:
- * { original, stars, starless, mask, noise, low, lowClean, lowSmooth, lowGlow, clean, smooth, done,
+ * { original, stars, starless, mask, noise, low, lowClean, lowSmooth, lowGlow, lowLanes, clean, smooth, done,
  *   sky, top, pixelNoise, largeNoise }.
  */
 function fdAnalyze( original, w, h )
@@ -1611,12 +1736,13 @@ function fdCombine( channels, settings, w, region, width, height, what, quick )
                   continue;
                }
                // One factor for all channels, so that the color stays.
-               let smooth = 0, wide = 0;
+               let smooth = 0, wide = 0, lane = 0;
                for ( let c = 0; c < count; ++c )
                {
                   glow[c] = fdReducedAt( channels[c].lowGlow, px, py );
                   smooth += (large[c] - channels[c].sky)/count;
                   wide += (glow[c] - channels[c].sky)/count;
+                  lane += fdReducedAt( channels[c].lowLanes, px, py )/count;
                }
                let extra = settings.detail*Math.max( 0, 1 - Math.max( 0, smooth )/top );
                let pixel = 0;
@@ -1635,19 +1761,22 @@ function fdCombine( channels, settings, w, region, width, height, what, quick )
                }
                // The same gain for all but the strongest structures.
                let more = (settings.contrast - 1)/(1 + Math.abs( smooth - wide )/(0.5*top));
-               // The glow of a bright nebula reaches over the sky beside it. Darkening can only
-               // take light that is there, else a black rim would form.
+               // The glow of a bright nebula reaches over the sky beside it. Only a lane with light
+               // on both sides gets darker, and only by light that is there, else a black rim would form.
                let darker = more*(wide - smooth);
                if ( darker > 0 )
                {
-                  let most = 0.8*Math.max( 0, smooth ) + unit;
+                  let most = Math.min( 0.8*Math.max( 0, smooth ) + unit, 1.5*(settings.contrast - 1)*lane );
                   more *= most/(most + darker);
                }
                for ( let c = 0; c < count; ++c )
                {
                   let q = channels[c];
                   let noise = q.original[at] - q.stars[at] - clean[c];
-                  let v = q.sky + factor*(light[c] + more*(clean[c] - glow[c])) + q.stars[at] + (1 - settings.amount)*noise;
+                  // Sky a little below the sky level is not brightened: that would dig a black bar
+                  // into the sky beside a bright nebula, whose wide glow sets the factor there.
+                  let own = light[c] + more*(clean[c] - glow[c]);
+                  let v = q.sky + ((own > 0) ? factor : 1)*own + q.stars[at] + (1 - settings.amount)*noise;
                   out[c][o] += Math.max( 0, Math.min( 1, v ) )/(n*n);
                }
             }
