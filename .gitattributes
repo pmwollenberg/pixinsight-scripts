@@ -1,0 +1,3 @@
+# PixInsight checks each package byte for byte.
+*.zip binary
+*.js text eol=lf

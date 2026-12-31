@@ -1,0 +1,14 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<xri version="1.0">
+   <description>
+      <p>PixInsight scripts for astrophotography.</p>
+   </description>
+   <platform os="all" arch="noarch" version="1.9.4:1.9.99">
+      <package fileName="packages/FaintDetail-0.6.0.zip" sha1="9a10771a3257029b8f15debc99e5c11727230dca" type="script" releaseDate="20261231162625">
+         <title>FaintDetail 0.6.0</title>
+         <description>
+            <p>Brings out faint nebula in noisy images such as OIII and SII.</p>
+         </description>
+      </package>
+   </platform>
+</xri>
